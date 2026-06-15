@@ -165,13 +165,17 @@ func (s *Service) fetchAndValidate(ctx context.Context, entry *storage.Entry, fi
 		}
 	}
 
-	// Store validation result
+	// Only cache permanent/refetchable failures and successes.
+	// Retryable errors (502, 503, 429) must not be cached: a single transient
+	// failure would poison the FUSE mount until restart.
 	// Keys are full download URLs and links rotate on refresh/expiry, so cap
 	// the map; resetting merely costs a re-validation per link.
-	if s.validated.Size() > maxValidatedEntries {
-		s.validated.Clear()
+	if linkErr := GetLinkError(validationErr); linkErr == nil || !linkErr.ShouldRetry() {
+		if s.validated.Size() > maxValidatedEntries {
+			s.validated.Clear()
+		}
+		s.validated.Store(link.DownloadLink, validationErr)
 	}
-	s.validated.Store(link.DownloadLink, validationErr)
 
 	if validationErr == nil {
 		return link, nil
