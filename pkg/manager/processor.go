@@ -462,6 +462,20 @@ func (m *Manager) SendToDebrid(ctx context.Context, importRequest *ImportRequest
 			errs = append(errs, fmt.Errorf("torrent %s returned nil after checking status", dbt.Name))
 			continue
 		}
+		if isEmptyDownloadedTorrent(torrent) {
+			_logger.Warn().
+				Str("id", torrent.Id).
+				Str("Provider", db.Config().Name).
+				Msg("Rejecting add: provider reported downloaded with no files")
+			if torrent.Id != "" {
+				id := torrent.Id
+				go func(id string) {
+					_ = db.DeleteTorrent(id)
+				}(id)
+			}
+			errs = append(errs, fmt.Errorf("%s reported downloaded but returned no files for %s", db.Config().Name, torrent.Name))
+			continue
+		}
 		return torrent, nil
 	}
 	if len(errs) == 0 {
@@ -469,4 +483,11 @@ func (m *Manager) SendToDebrid(ctx context.Context, importRequest *ImportRequest
 	}
 	joinedErrors := errors.Join(errs...)
 	return nil, fmt.Errorf("failed to process torrent: %w", joinedErrors)
+}
+
+// isEmptyDownloadedTorrent is the TorBox (and similar) fake-success case:
+// the provider accepts the magnet, marks it downloaded, but returns files: {}.
+// Treating that as success makes *arr import a hollow folder that later goes stale.
+func isEmptyDownloadedTorrent(t *debridTypes.Torrent) bool {
+	return t != nil && t.Status == debridTypes.TorrentStatusDownloaded && len(t.Files) == 0
 }
