@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/rs/zerolog"
 	"github.com/sirrobot01/decypharr/internal/config"
@@ -20,6 +21,12 @@ var (
 	rotatingLogFile     *lumberjack.Logger
 )
 
+const (
+	logMaxSizeMB  = 10
+	logMaxAgeDays = 7
+	logMaxBackups = 7
+)
+
 func GetLogPath() string {
 	logsDir := filepath.Join(config.GetMainPath(), "logs")
 
@@ -32,18 +39,35 @@ func GetLogPath() string {
 	return logsDir
 }
 
+func NewRotatingFile(filename string) *lumberjack.Logger {
+	l := &lumberjack.Logger{
+		Filename:   filename,
+		MaxSize:    logMaxSizeMB,
+		MaxAge:     logMaxAgeDays,
+		MaxBackups: logMaxBackups,
+		Compress:   true,
+	}
+	// lumberjack only applies MaxAge when a rotation happens. Daily Rotate()
+	// makes the 7-day cap real even if the current file never hits MaxSize.
+	if info, err := os.Stat(filename); err == nil && time.Since(info.ModTime()) >= 24*time.Hour {
+		_ = l.Rotate()
+	}
+	go func() {
+		t := time.NewTicker(24 * time.Hour)
+		defer t.Stop()
+		for range t.C {
+			_ = l.Rotate()
+		}
+	}()
+	return l
+}
+
 // sharedRotatingLogFile returns the process-wide lumberjack writer. All
 // component loggers share one rotator so they don't race on the same file
 // (each *lumberjack.Logger runs its own mill goroutine and rotation cycle).
 func sharedRotatingLogFile() *lumberjack.Logger {
 	rotatingLogFileOnce.Do(func() {
-		rotatingLogFile = &lumberjack.Logger{
-			Filename:   filepath.Join(GetLogPath(), "decypharr.log"),
-			MaxSize:    10,
-			MaxAge:     15,
-			MaxBackups: 10,
-			Compress:   true,
-		}
+		rotatingLogFile = NewRotatingFile(filepath.Join(GetLogPath(), "decypharr.log"))
 	})
 	return rotatingLogFile
 }
