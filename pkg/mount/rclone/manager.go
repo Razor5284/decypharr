@@ -18,7 +18,6 @@ import (
 	"github.com/sirrobot01/decypharr/internal/logger"
 	"github.com/sirrobot01/decypharr/internal/rclone"
 	"github.com/sirrobot01/decypharr/pkg/manager"
-	"gopkg.in/natefinch/lumberjack.v2"
 )
 
 const (
@@ -118,13 +117,7 @@ func (m *Manager) Start(ctx context.Context) error {
 		return nil
 	}
 	// Use lumberjack for log rotation instead of rclone's --log-file
-	rotatingLog := &lumberjack.Logger{
-		Filename:   filepath.Join(logger.GetLogPath(), "rclone.log"),
-		MaxSize:    10, // 10 MB
-		MaxAge:     15, // 15 days
-		MaxBackups: 5,  // Keep max 5 backup files
-		Compress:   true,
-	}
+	rotatingLog := logger.NewRotatingFile(filepath.Join(logger.GetLogPath(), "rclone.log"))
 
 	args := []string{
 		"rcd",
