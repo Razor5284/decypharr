@@ -125,19 +125,42 @@ func ReadMagnetFile(file io.Reader) string {
 }
 
 func OpenMagnetHttpURL(magnetLink string, rmTrackerUrls bool) (*Magnet, error) {
-	resp, err := http.Get(magnetLink)
+	// Prowlarr/Jackett often 302 to magnet:?… Go's default client then tries to
+	// GET the magnet URI and fails. Capture magnet redirects and magnet bodies.
+	var magnetRedirect string
+	client := &http.Client{
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			loc := req.URL.String()
+			if strings.HasPrefix(loc, "magnet:") {
+				magnetRedirect = loc
+				return http.ErrUseLastResponse
+			}
+			if len(via) >= 10 {
+				return fmt.Errorf("stopped after 10 redirects")
+			}
+			return nil
+		},
+	}
+	resp, err := client.Get(magnetLink)
 	if err != nil {
 		return nil, fmt.Errorf("error making GET request: %v", err)
 	}
-	defer func(resp *http.Response) {
-		err := resp.Body.Close()
-		if err != nil {
-			return
-		}
-	}(resp) // Ensure the response is closed after the function ends
+	defer resp.Body.Close()
+
+	if magnetRedirect != "" {
+		return GetMagnetInfo(magnetRedirect, rmTrackerUrls)
+	}
+	if loc := resp.Header.Get("Location"); strings.HasPrefix(loc, "magnet:") {
+		return GetMagnetInfo(loc, rmTrackerUrls)
+	}
+
 	torrentData, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("error reading response body: %v", err)
+	}
+	trimmed := strings.TrimSpace(string(torrentData))
+	if strings.HasPrefix(trimmed, "magnet:") {
+		return GetMagnetInfo(trimmed, rmTrackerUrls)
 	}
 	return GetMagnetFromBytes(torrentData, rmTrackerUrls)
 }
