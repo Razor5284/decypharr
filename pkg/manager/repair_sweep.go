@@ -38,6 +38,9 @@ type candidate struct {
 	arrName    string
 	arrKind    storage.ArrKind
 	contentMap map[string]arr.ContentFile // file_name -> Arr metadata when source=arr
+	// orphan is a library file owned by an Arr but missing from the managed
+	// store. Repair must still DeleteFiles + SearchMissing or these rot in place.
+	orphan bool
 }
 
 // healCache memoizes per-infohash auto-heal results within one sweep so
@@ -295,13 +298,21 @@ func (r *Repair) probeEntry(ctx context.Context, runID string, c *candidate, hea
 	s := r.manager.storage
 	// Lazily load the entry body. Enumeration only recorded the name, so the
 	// store isn't fully decoded up front. A vanished or empty entry is a skip
-	// (nil tells the worker not to count it).
-	if c.item == nil {
+	// (nil tells the worker not to count it) unless this is an Arr library
+	// orphan — those are probed via the library path instead.
+	if c.item == nil && !c.orphan {
 		item, err := s.GetEntryItem(c.name)
 		if err != nil || item == nil || len(item.Files) == 0 {
+			if len(c.contentMap) > 0 {
+				c.orphan = true
+				return r.probeOrphanArrCandidate(ctx, runID, c)
+			}
 			return nil
 		}
 		c.item = item
+	}
+	if c.orphan || (c.item == nil && len(c.contentMap) > 0) {
+		return r.probeOrphanArrCandidate(ctx, runID, c)
 	}
 
 	h, _ := s.GetEntryHealth(c.name)
@@ -351,6 +362,132 @@ func (r *Repair) probeEntry(ctx context.Context, runID string, c *candidate, hea
 
 	r.saveHealth(h)
 	return h
+}
+
+const orphanLibraryProbeTimeout = 8 * time.Second
+
+// probeOrphanArrCandidate checks Arr library files that have no managed Decypharr
+// entry. A dead symlink / empty FUSE dir / I/O error is HealthBroken so
+// healBrokenEntry can DeleteFiles + SearchMissing.
+func (r *Repair) probeOrphanArrCandidate(ctx context.Context, runID string, c *candidate) *storage.EntryHealth {
+	s := r.manager.storage
+	h, _ := s.GetEntryHealth(c.name)
+	if h == nil {
+		h = &storage.EntryHealth{EntryName: c.name}
+	}
+	previous := h.Status
+	h.PreviousStatus = previous
+	h.Status = storage.HealthRepairing
+	h.ActiveRunID = runID
+	h.Protocol = ""
+	r.saveHealth(h)
+
+	results := make([]fileResult, 0, len(c.contentMap))
+	for _, cf := range c.contentMap {
+		results = append(results, probeOrphanLibraryFile(ctx, cf))
+	}
+
+	broken := r.brokenFiles(c, results)
+	final := rollupStatus(results)
+	h.Status = final
+	h.FileCount = len(results)
+	h.BrokenFiles = broken
+	h.BrokenCount = len(broken)
+	h.LastCheckedAt = time.Now()
+	h.NextCheckDueAt = h.LastCheckedAt.Add(r.recheckInterval())
+	h.Dirty = false
+	h.DirtyReason = ""
+	h.ActiveRunID = ""
+	h.PreviousStatus = ""
+	switch final {
+	case storage.HealthHealthy:
+		h.LastOKAt = h.LastCheckedAt
+		h.FailureReason = ""
+	case storage.HealthBroken:
+		h.LastFailedAt = h.LastCheckedAt
+		h.FailureReason = topReason(broken)
+	}
+	r.saveHealth(h)
+	return h
+}
+
+func probeOrphanLibraryFile(ctx context.Context, cf arr.ContentFile) fileResult {
+	name := cf.TargetPath
+	if name == "" {
+		name = filepath.Base(cf.Path)
+	}
+	res := fileResult{name: name}
+	if cf.Path == "" {
+		res.broken = true
+		res.reason = "library_missing"
+		return res
+	}
+
+	pctx, cancel := context.WithTimeout(ctx, orphanLibraryProbeTimeout)
+	defer cancel()
+
+	type probe struct {
+		err   error
+		isDir bool
+		empty bool
+		n     int
+	}
+	ch := make(chan probe, 1)
+	go func() {
+		fi, err := os.Stat(cf.Path)
+		if err != nil {
+			ch <- probe{err: err}
+			return
+		}
+		if fi.IsDir() {
+			ents, err := os.ReadDir(cf.Path)
+			ch <- probe{err: err, isDir: true, empty: err == nil && len(ents) == 0}
+			return
+		}
+		f, err := os.Open(cf.Path)
+		if err != nil {
+			ch <- probe{err: err}
+			return
+		}
+		defer f.Close()
+		buf := make([]byte, 1)
+		n, err := f.Read(buf)
+		if n > 0 {
+			ch <- probe{n: n}
+			return
+		}
+		ch <- probe{err: err, n: n}
+	}()
+
+	select {
+	case <-pctx.Done():
+		res.broken = true
+		res.reason = "library_read_timeout"
+		return res
+	case p := <-ch:
+		if p.err != nil {
+			if os.IsNotExist(p.err) {
+				res.broken = true
+				res.reason = "library_missing"
+				return res
+			}
+			res.broken = true
+			res.reason = "library_unreadable"
+			return res
+		}
+		if p.isDir && p.empty {
+			res.broken = true
+			res.reason = "library_empty_dir"
+			return res
+		}
+		if !p.isDir && p.n == 0 {
+			res.broken = true
+			res.reason = "library_empty_file"
+			return res
+		}
+		res.healthy = true
+		return res
+	}
 }
 
 // probeFiles fans per-file probes inside a single entry, capped at
@@ -557,10 +694,12 @@ func (r *Repair) brokenFiles(c *candidate, results []fileResult) []storage.Broke
 			Protocol:  res.protocol,
 			Reason:    res.reason,
 		}
-		if file, ok := c.item.Files[res.name]; ok && file != nil {
-			bf.Size = file.Size
-			if bf.InfoHash == "" {
-				bf.InfoHash = file.InfoHash
+		if c.item != nil {
+			if file, ok := c.item.Files[res.name]; ok && file != nil {
+				bf.Size = file.Size
+				if bf.InfoHash == "" {
+					bf.InfoHash = file.InfoHash
+				}
 			}
 		}
 		if cf, ok := c.contentMap[res.name]; ok {
@@ -830,6 +969,9 @@ func (r *Repair) filterCandidateByProtocol(c *candidate, scope string) *candidat
 	// For lazily-enumerated candidates load it here (only the due subset
 	// reaches this point, so it doesn't reintroduce a whole-store decode).
 	if c.item == nil {
+		if c.orphan || len(c.contentMap) > 0 {
+			return c
+		}
 		item, err := r.manager.GetEntryItem(c.name)
 		if err != nil || item == nil {
 			return nil
@@ -936,14 +1078,16 @@ func (r *Repair) collectArrMediaCandidates(ctx context.Context, a *arr.Arr, medi
 		for entryPath, files := range collectArrFiles(content) {
 			name := filepath.Clean(filepath.Base(entryPath))
 			item, err := r.manager.GetEntryItem(name)
-			if err != nil || item == nil {
-				continue
+			orphan := err != nil || item == nil || len(item.Files) == 0
+			if orphan {
+				item = nil
 			}
 			c, ok := out[name]
 			if !ok {
 				c = &candidate{
 					name:       name,
 					item:       item,
+					orphan:     orphan,
 					arrName:    a.Name,
 					arrKind:    kind,
 					contentMap: make(map[string]arr.ContentFile),
@@ -952,6 +1096,11 @@ func (r *Repair) collectArrMediaCandidates(ctx context.Context, a *arr.Arr, medi
 			}
 			if c.contentMap == nil {
 				c.contentMap = make(map[string]arr.ContentFile)
+			}
+			if orphan {
+				c.orphan = true
+			} else if c.item == nil {
+				c.item = item
 			}
 			for _, f := range files {
 				f.EntryName = name
@@ -973,6 +1122,12 @@ func mergeCandidates(dst, src map[string]*candidate) {
 		if existing.arrName == "" {
 			existing.arrName = c.arrName
 			existing.arrKind = c.arrKind
+		}
+		if c.item != nil {
+			existing.item = c.item
+			existing.orphan = false
+		} else if c.orphan {
+			existing.orphan = true
 		}
 		if existing.contentMap == nil {
 			existing.contentMap = make(map[string]arr.ContentFile)
@@ -1013,6 +1168,10 @@ func (r *Repair) filterDueCandidates(in map[string]*candidate, ignoreLastChecked
 	out := make(map[string]*candidate, len(in))
 	skipped := 0
 	for name, c := range in {
+		if c != nil && c.orphan {
+			out[name] = c
+			continue
+		}
 		h, _ := r.manager.storage.GetEntryHealth(name)
 		if h != nil && !h.IsDue(now, recheck) {
 			skipped++
