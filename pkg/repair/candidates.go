@@ -17,6 +17,9 @@ type candidate struct {
 	arrName    string
 	arrKind    storage.ArrKind
 	contentMap map[string]arr.ContentFile
+	// orphan is a library file owned by an Arr but missing from the managed
+	// store. Repair must still DeleteFiles + SearchMissing or these rot in place.
+	orphan bool
 }
 
 func (r *Service) enumerateCandidates(ctx context.Context, cfg config.RepairConfig) (map[string]*candidate, error) {
@@ -42,6 +45,9 @@ func (r *Service) filterCandidatesByProtocol(candidates map[string]*candidate, s
 func (r *Service) filterCandidateByProtocol(candidate *candidate, scope string) *candidate {
 	if candidate == nil {
 		return nil
+	}
+	if candidate.orphan {
+		return candidate
 	}
 	if candidate.item == nil {
 		item, err := r.storage.GetEntryItem(candidate.name)
@@ -102,6 +108,10 @@ func (r *Service) filterDueCandidates(candidates map[string]*candidate, opts Run
 	due := make(map[string]*candidate, len(candidates))
 	skipped := 0
 	for name, candidate := range candidates {
+		if candidate != nil && candidate.orphan {
+			due[name] = candidate
+			continue
+		}
 		health, _ := r.storage.GetEntryHealth(name)
 		if health == nil || health.IsDue(now, recheck) {
 			due[name] = candidate

@@ -97,19 +97,26 @@ func (r *Service) collectArrMediaCandidates(ctx context.Context, instance arr.Ar
 		for entryPath, files := range grouped {
 			name := filepath.Clean(filepath.Base(entryPath))
 			item, err := r.storage.GetEntryItem(name)
-			if err != nil || item == nil {
-				continue
+			orphan := err != nil || item == nil || len(item.Files) == 0
+			if orphan {
+				item = nil
 			}
 			found := candidates[name]
 			if found == nil {
 				found = &candidate{
 					name:       name,
 					item:       item,
+					orphan:     orphan,
 					arrName:    instance.Name,
 					arrKind:    arrKindFromType(kind),
 					contentMap: make(map[string]arr.ContentFile),
 				}
 				candidates[name] = found
+			}
+			if orphan {
+				found.orphan = true
+			} else if found.item == nil {
+				found.item = item
 			}
 			for _, file := range files {
 				file.EntryName = name
@@ -160,6 +167,12 @@ func mergeCandidates(dst, src map[string]*candidate) {
 		if existing.arrName == "" {
 			existing.arrName = candidate.arrName
 			existing.arrKind = candidate.arrKind
+		}
+		if candidate.item != nil {
+			existing.item = candidate.item
+			existing.orphan = false
+		} else if candidate.orphan {
+			existing.orphan = true
 		}
 		if existing.contentMap == nil {
 			existing.contentMap = make(map[string]arr.ContentFile)

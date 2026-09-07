@@ -11,12 +11,19 @@ import (
 
 func (r *Service) probeEntry(ctx context.Context, runID string, c *candidate, heal *errorCache, nzb *nzbProber, opts RunOptions, autoRepair bool) *storage.EntryHealth {
 	s := r.storage
-	if c.item == nil {
+	if c.item == nil && !c.orphan {
 		item, err := s.GetEntryItem(c.name)
 		if err != nil || item == nil || len(item.Files) == 0 {
+			if len(c.contentMap) > 0 {
+				c.orphan = true
+				return r.probeOrphanArrCandidate(ctx, runID, c)
+			}
 			return nil
 		}
 		c.item = item
+	}
+	if c.orphan || (c.item == nil && len(c.contentMap) > 0) {
+		return r.probeOrphanArrCandidate(ctx, runID, c)
 	}
 
 	h, _ := s.GetEntryHealth(c.name)

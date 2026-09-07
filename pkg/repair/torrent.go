@@ -127,10 +127,12 @@ func (r *Service) brokenFiles(candidate *candidate, results []fileResult) []stor
 			Protocol:  result.protocol,
 			Reason:    result.reason,
 		}
-		if managed, ok := candidate.item.Files[result.name]; ok && managed != nil {
-			file.Size = managed.Size
-			if file.InfoHash == "" {
-				file.InfoHash = managed.InfoHash
+		if candidate.item != nil {
+			if managed, ok := candidate.item.Files[result.name]; ok && managed != nil {
+				file.Size = managed.Size
+				if file.InfoHash == "" {
+					file.InfoHash = managed.InfoHash
+				}
 			}
 		}
 		if content, ok := candidate.contentMap[result.name]; ok {
