@@ -29,7 +29,7 @@ FROM alpine:latest
 ARG VERSION=0.0.0
 ARG CHANNEL=dev
 LABEL version="${VERSION}-${CHANNEL}"
-RUN apk add --no-cache fuse3 ca-certificates su-exec shadow curl unzip tzdata && \
+RUN apk add --no-cache fuse3 ca-certificates su-exec shadow curl unzip tzdata libstdc++ libgcc && \
   echo "user_allow_other" >> /etc/fuse.conf && \
   case "$(uname -m)" in \
     x86_64)  ARCH=amd64 ;; \
